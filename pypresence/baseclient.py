@@ -120,9 +120,15 @@ class BaseClient:
             raise ConnectionTimeout
 
         self.send_data(0, {'v': 1, 'client_id': self.client_id})
-        preamble = await self.sock_reader.read(8)
-        code, length = struct.unpack('<ii', preamble)
-        data = json.loads(await self.sock_reader.read(length))
+        # Bounded so a client that never answers can't freeze Anki's main thread.
+        try:
+            preamble = await asyncio.wait_for(self.sock_reader.readexactly(8), self.response_timeout)
+            code, length = struct.unpack('<ii', preamble)
+            data = json.loads(await asyncio.wait_for(self.sock_reader.readexactly(length), self.response_timeout))
+        except asyncio.TimeoutError:
+            raise ResponseTimeout
+        except asyncio.IncompleteReadError:
+            raise PipeClosed
         if 'code' in data:
             if data['message'] == 'Invalid Client ID':
                 raise InvalidID
