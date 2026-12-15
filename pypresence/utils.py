@@ -40,7 +40,13 @@ def get_ipc_path(pipe=None):
         full_path = os.path.abspath(os.path.join(tempdir, path))
         if sys.platform == 'win32' or os.path.isdir(full_path):
             for entry in os.scandir(full_path):
-                if entry.name.startswith(ipc) and os.path.exists(entry):
+                if not entry.name.startswith(ipc):
+                    continue
+                # On Windows, os.path.exists() on a named pipe opens it as a
+                # client. The Rust desktop client ("phoenix") keeps few spare
+                # instances, so that probe fails with ERROR_PIPE_BUSY and the
+                # pipe looked missing. Being listed is proof enough there.
+                if sys.platform == 'win32' or os.path.exists(entry):
                     return entry.path
 
 

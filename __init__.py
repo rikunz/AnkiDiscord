@@ -72,10 +72,14 @@ class DiscordRichPresence:
         self.last_update_time = 0
         self.update_cooldown = 2  # Minimum seconds between updates
         self.connection_attempts = 0
-        self.max_connection_attempts = 3
-        self.retry_delay = 5  # seconds
-        self.last_connection_attempt = 0
-        self.retry_timer = None  # track the pending retry timer to avoid stacking
+        self.fast_retry_attempts = 3  # quick retries before backing off
+        self.retry_delay = 5  # seconds between the quick retries
+        self.slow_retry_delay = 30  # after that, keep trying at this pace forever
+        self.retry_timer = None  # pending background connect, if any
+        self._connecting = False  # a background connect is running right now
+        self._retry_lock = threading.Lock()
+        # Last presence asked for, re-sent as soon as a connection comes up.
+        self.last_request = None
 
         # State tracking
         self.current_state = ""
@@ -87,58 +91,81 @@ class DiscordRichPresence:
         self.skip_edit = 0
         self.skip_answer = 0
 
-        # Initialize connection
+        # Connect off the main thread so a slow or missing Discord can't
+        # stall Anki's startup.
         if PYPRESENCE_AVAILABLE:
-            self._connect_with_retry()
+            self._ensure_retry_scheduled(0)
 
-    def _schedule_retry(self, delay):
-        """Schedule a single background retry, cancelling any previous one."""
+    def _ensure_retry_scheduled(self, delay):
+        """Start a background connect after `delay` unless one is already pending."""
+        with self._retry_lock:
+            if self._connecting or self.retry_timer is not None:
+                return
+            timer = threading.Timer(delay, self._background_connect)
+            timer.daemon = True
+            self.retry_timer = timer
+            timer.start()
+
+    def _background_connect(self):
+        """Try to connect; on failure keep retrying (never give up for good).
+
+        Previously the add-on stopped after 3 failed attempts until Anki was
+        restarted, so opening Anki before Discord meant no presence at all.
+        """
+        with self._retry_lock:
+            self.retry_timer = None
+            self._connecting = True
         try:
-            if self.retry_timer is not None:
-                self.retry_timer.cancel()
+            ok = self._connect()
+        finally:
+            with self._retry_lock:
+                self._connecting = False
+
+        if ok:
+            self.connection_attempts = 0
+            self._run_on_main(self._resend_last_request)
+        else:
+            self.connection_attempts += 1
+            if self.connection_attempts < self.fast_retry_attempts:
+                self._ensure_retry_scheduled(self.retry_delay)
+            else:
+                self._ensure_retry_scheduled(self.slow_retry_delay)
+
+    def _connect(self):
+        """Open a fresh connection to Discord. Returns True on success."""
+        if self.rpc:
+            try:
+                self.rpc.close()
+            except Exception:
+                pass
+            self.rpc = None
+
+        try:
+            rpc = Presence(CLIENT_ID)
+            rpc.connect()
+        except Exception:
+            self.connected = False
+            return False
+
+        self.rpc = rpc
+        self.connected = True
+        return True
+
+    def _run_on_main(self, func):
+        """Run func on Anki's main thread (collection access must happen there)."""
+        taskman = getattr(mw, "taskman", None)
+        if taskman is None:
+            return
+        try:
+            taskman.run_on_main(func)
         except Exception:
             pass
 
-        timer = threading.Timer(delay, self._connect_with_retry)
-        timer.daemon = True
-        self.retry_timer = timer
-        timer.start()
-
-    def _connect_with_retry(self):
-        """Attempt to connect to Discord with retry logic"""
-        current_time = time.time()
-
-        # Don't retry too frequently
-        if current_time - self.last_connection_attempt < self.retry_delay:
-            return False
-
-        if self.connection_attempts >= self.max_connection_attempts:
-            return False
-
-        self.last_connection_attempt = current_time
-
-        try:
-            if self.rpc:
-                try:
-                    self.rpc.close()
-                except Exception:
-                    pass
-
-            self.rpc = Presence(CLIENT_ID)
-            self.rpc.connect()
-            self.connected = True
-            self.connection_attempts = 0
-            return True
-
-        except Exception:
-            self.connected = False
-            self.connection_attempts += 1
-
-            # Schedule retry in background
-            if self.connection_attempts < self.max_connection_attempts:
-                self._schedule_retry(self.retry_delay)
-
-            return False
+    def _resend_last_request(self):
+        """Show the latest requested presence right after (re)connecting."""
+        if self.last_request:
+            state, details, small_image = self.last_request
+            self.update_presence(state, details, small_image, force_update=True)
 
     def _calculate_cards_done_today(self):
         """Calculate how many cards were reviewed today"""
@@ -210,6 +237,9 @@ class DiscordRichPresence:
         """Update Discord Rich Presence with rate limiting and error handling"""
         current_time = time.time()
 
+        # Remember it so it can be shown as soon as Discord is reachable.
+        self.last_request = (state, details, small_image)
+
         # Rate limiting - don't update too frequently unless forced
         if not force_update and current_time - self.last_update_time < self.update_cooldown:
             return
@@ -225,10 +255,11 @@ class DiscordRichPresence:
         state = _truncate(state)
         details = _truncate(details)
 
-        # Try to connect if not connected
+        # Not connected: make sure a background connect is on its way. It will
+        # re-send last_request once it succeeds.
         if not self.connected:
-            if not self._connect_with_retry():
-                return
+            self._ensure_retry_scheduled(0)
+            return
 
         try:
             activity = {
@@ -252,7 +283,7 @@ class DiscordRichPresence:
             self.connected = False
 
             # Try to reconnect in background
-            self._schedule_retry(1.0)
+            self._ensure_retry_scheduled(1.0)
 
     def clear(self):
         """Clear the presence shown in Discord without dropping the connection."""
@@ -267,9 +298,10 @@ class DiscordRichPresence:
     def close(self):
         """Clean up Discord connection"""
         try:
-            if self.retry_timer is not None:
-                self.retry_timer.cancel()
-                self.retry_timer = None
+            with self._retry_lock:
+                if self.retry_timer is not None:
+                    self.retry_timer.cancel()
+                    self.retry_timer = None
         except Exception:
             pass
 
